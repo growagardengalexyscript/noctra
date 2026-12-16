@@ -646,6 +646,22 @@ local function baseConfig()
         npcFolder       = "",
         -- Model names the profile wants highlighted, e.g. { "Basketball" }.
         itemNames       = {},
+
+        -- [UNSET | provenance: none | source: none | unverified]
+        -- Team is the field a sports or shooter game is most likely to keep
+        -- off Player.Team. "auto" walks every engine-visible source in order
+        -- and remembers which one answered. The others force one source.
+        -- MISC > Team probe prints what each source yields for every player
+        -- in the list, which is how this gets filled from what the game
+        -- actually holds rather than from a name I decided was true.
+        teamSource      = "auto",
+        teamAttribute   = "",
+        teamValuePath   = "",
+        -- What happens when no source answers for a player. "skip" refuses
+        -- to aim at anyone whose team cannot be read, so a check that cannot
+        -- see teams fails loudly instead of quietly passing everyone through.
+        -- "target" is the old behaviour: unknown team means fair game.
+        teamUnknown     = "skip",
     }
 end
 
@@ -2961,11 +2977,279 @@ local function getHealth(rig)
     return nil, nil
 end
 
+----------------------------------------------------------------------
+-- team
+--
+-- Player.Team is ONE source and it is empty in most games that run their
+-- own roster. The old check read only that field, so two nils compared as
+-- "teams differ" and every teammate passed straight through as a target.
+-- That is the bug.
+--
+-- Each source below either exists on the instance or it does not, which is
+-- an engine fact checked at runtime. The probe names are candidates to look
+-- for, never values I decided were true: whichever source answers is
+-- reported, and MISC > Team probe prints what every source yields for every
+-- player so the right one can be pinned in config.
+--
+-- Grouped into one table for the same reason Tabs and Cfgio are: the main
+-- chunk is four locals short of Luau's 200-register ceiling.
+----------------------------------------------------------------------
+
+local Team = {
+    probeNames = {
+        "Team", "team", "TeamName", "teamName",
+        "Side", "side", "Squad", "squad", "Faction", "faction",
+    },
+    source       = "none",
+    evidence     = "",
+    warned       = false,
+    lastLocalAt  = -1,
+    lastLocalKey = nil,
+    lastLocalSrc = nil,
+}
+
+function Team.keyFromValue(v)
+    local t = typeof(v)
+    if t == "string" then
+        if v == "" then return nil end
+        return "s:" .. v
+    elseif t == "number" then
+        return "n:" .. tostring(v)
+    elseif t == "boolean" then
+        return "b:" .. tostring(v)
+    elseif t == "BrickColor" then
+        return "bc:" .. v.Name
+    elseif t == "Color3" then
+        return string.format("c3:%d,%d,%d",
+            round(v.R * 255), round(v.G * 255), round(v.B * 255))
+    elseif t == "Instance" then
+        return "i:" .. v.Name
+    end
+    return nil
+end
+
+function Team.nodeByPath(player, path)
+    if type(path) ~= "string" or path == "" then return nil end
+    local node = player
+    for part in string.gmatch(path, "[^%.]+") do
+        if typeof(node) ~= "Instance" then return nil end
+        node = node:FindFirstChild(part)
+        if not node then return nil end
+    end
+    return node
+end
+
+function Team.fromPlayerTeam(player)
+    local ok, t = pcall(function() return player.Team end)
+    if not ok or t == nil then return nil end
+    return "team:" .. t.Name, "Player.Team"
+end
+
+-- TeamColor only means anything while the player is not Neutral: a neutral
+-- player still carries whatever colour was last written to that property.
+function Team.fromTeamColor(player)
+    local okN, neutral = pcall(function() return player.Neutral end)
+    if okN and neutral == true then return nil end
+    local ok, tc = pcall(function() return player.TeamColor end)
+    if not ok or typeof(tc) ~= "BrickColor" then return nil end
+    return "tc:" .. tc.Name, "Player.TeamColor"
+end
+
+function Team.fromNamedAttribute(player, name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local ok, v = pcall(function() return player:GetAttribute(name) end)
+    if not ok then return nil end
+    local key = Team.keyFromValue(v)
+    if not key then return nil end
+    return key, "attribute " .. name
+end
+
+function Team.fromAttributeProbe(player)
+    local ok, attrs = pcall(function() return player:GetAttributes() end)
+    if not ok or type(attrs) ~= "table" then return nil end
+    for _, probe in ipairs(Team.probeNames) do
+        local key = Team.keyFromValue(attrs[probe])
+        if key then return key, "attribute " .. probe end
+    end
+    return nil
+end
+
+function Team.fromNamedValue(player, path)
+    local node = Team.nodeByPath(player, path)
+    if not node or not node:IsA("ValueBase") then return nil end
+    local key = Team.keyFromValue(node.Value)
+    if not key then return nil end
+    return key, "value " .. path
+end
+
+-- Direct ValueBase children of the Player, then of leaderstats, which is
+-- where a roster written in Luau most often ends up.
+function Team.fromValueProbe(player)
+    local roots = { player }
+    local stats = player:FindFirstChild("leaderstats")
+    if stats then table.insert(roots, stats) end
+
+    for _, root in ipairs(roots) do
+        for _, probe in ipairs(Team.probeNames) do
+            local node = root:FindFirstChild(probe)
+            if node and node:IsA("ValueBase") then
+                local key = Team.keyFromValue(node.Value)
+                if key then
+                    local where = (root == player) and "value " or "leaderstats "
+                    return key, where .. probe
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Returns the team key and the source that produced it, or nil when nothing
+-- answered. Never guesses, never falls back to a constant.
+function Team.read(player)
+    local cfg = CFG()
+    local mode = cfg.teamSource
+
+    if mode == "player" then
+        return Team.fromPlayerTeam(player)
+    elseif mode == "teamcolor" then
+        return Team.fromTeamColor(player)
+    elseif mode == "attribute" then
+        return Team.fromNamedAttribute(player, cfg.teamAttribute)
+    elseif mode == "value" then
+        return Team.fromNamedValue(player, cfg.teamValuePath)
+    end
+
+    local key, src = Team.fromPlayerTeam(player)
+    if key then return key, src end
+
+    key, src = Team.fromTeamColor(player)
+    if key then return key, src end
+
+    if cfg.teamAttribute ~= "" then
+        key, src = Team.fromNamedAttribute(player, cfg.teamAttribute)
+        if key then return key, src end
+    end
+
+    if cfg.teamValuePath ~= "" then
+        key, src = Team.fromNamedValue(player, cfg.teamValuePath)
+        if key then return key, src end
+    end
+
+    key, src = Team.fromAttributeProbe(player)
+    if key then return key, src end
+
+    key, src = Team.fromValueProbe(player)
+    if key then return key, src end
+
+    return nil
+end
+
+-- Prints what every source yields for every player in the list, plus the
+-- full attribute and ValueBase inventory. This is the tool that turns an
+-- unknown team system into one config line.
+
+-- The readout row runs every frame while the menu is open, and a full read
+-- walks attributes and ValueBase children. Cache it; a roster does not change
+-- between frames.
+function Team.readLocalCached()
+    local now = os.clock()
+    if now - Team.lastLocalAt < 0.4 then
+        return Team.lastLocalKey, Team.lastLocalSrc
+    end
+    Team.lastLocalAt = now
+    Team.lastLocalKey, Team.lastLocalSrc = Team.read(LocalPlayer)
+    return Team.lastLocalKey, Team.lastLocalSrc
+end
+function Team.probeReport()
+    local cfg = CFG()
+    local lines = {}
+    table.insert(lines, "NOCTRA team probe")
+    table.insert(lines, string.format("  teamSource    %s", tostring(cfg.teamSource)))
+    table.insert(lines, string.format("  teamUnknown   %s", tostring(cfg.teamUnknown)))
+    table.insert(lines, "")
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        local tag = (player == LocalPlayer) and "  [you] " or "        "
+        table.insert(lines, tag .. player.Name)
+
+        local rows = {
+            { "Player.Team",      Team.fromPlayerTeam(player) },
+            { "Player.TeamColor", Team.fromTeamColor(player) },
+            { "attribute probe",  Team.fromAttributeProbe(player) },
+            { "value probe",      Team.fromValueProbe(player) },
+        }
+        for _, row in ipairs(rows) do
+            table.insert(lines, string.format("            %-18s %s",
+                row[1], tostring(row[2] or "nil")))
+        end
+
+        local okAttrs, attrs = pcall(function() return player:GetAttributes() end)
+        if okAttrs and type(attrs) == "table" then
+            local names = {}
+            for name in pairs(attrs) do table.insert(names, name) end
+            table.sort(names)
+            table.insert(lines, string.format("            %-18s %s",
+                "all attributes", (#names > 0) and table.concat(names, ", ") or "none"))
+        end
+
+        local kids = {}
+        for _, child in ipairs(player:GetChildren()) do
+            if child:IsA("ValueBase") then
+                table.insert(kids, child.Name .. "=" .. tostring(child.Value))
+            end
+        end
+        local stats = player:FindFirstChild("leaderstats")
+        if stats then
+            for _, child in ipairs(stats:GetChildren()) do
+                if child:IsA("ValueBase") then
+                    table.insert(kids, "leaderstats." .. child.Name .. "=" .. tostring(child.Value))
+                end
+            end
+        end
+        table.insert(lines, string.format("            %-18s %s",
+            "value children", (#kids > 0) and table.concat(kids, ", ") or "none"))
+    end
+
+    local text = table.concat(lines, "\n")
+    warn(text)
+    if type(setclipboard) == "function" then pcall(setclipboard, text) end
+    return text
+end
+
+-- true  = same team, hide or skip
+-- false = different team, valid target
+--
+-- An unreadable team is NOT "different team" any more. Under the default
+-- teamUnknown = "skip" it reads as same team, so a check that cannot see the
+-- roster refuses targets instead of passing everyone, and says so once.
 local function sameTeam(player)
-    local a = LocalPlayer.Team
-    local b = player.Team
-    if a == nil or b == nil then return false end
-    return a == b
+    local cfg = CFG()
+
+    local mine, mineSrc = Team.readLocalCached()
+    local theirs        = Team.read(player)
+
+    if mine and theirs then
+        Team.source   = mineSrc or "unknown"
+        Team.evidence = string.format("local %s  |  target %s", mine, theirs)
+        return mine == theirs
+    end
+
+    Team.source   = "none"
+    Team.evidence = string.format("local %s  |  target %s",
+        tostring(mine or "unreadable"), tostring(theirs or "unreadable"))
+
+    if cfg.teamUnknown == "target" then
+        return false
+    end
+
+    if not Team.warned then
+        Team.warned = true
+        notify("team unreadable here - the team check is refusing every target. "
+            .. "Run MISC > Team probe and pin the source, or set MISC > Unknown "
+            .. "team to TARGET.", "warn", 9)
+    end
+    return true
 end
 
 ----------------------------------------------------------------------
@@ -3737,6 +4021,72 @@ local function resolveFromPath(path)
         if not node then return nil end
     end
     return node
+end
+
+-- Channels readChannel knows, in the order worth trying on an unknown
+-- instance: a shot meter is usually a bar that scales or slides.
+local HINT_CHANNELS = {
+    "Size.X.Scale", "Size.Y.Scale", "Position.X.Scale", "Position.Y.Scale",
+    "Rotation", "Value", "Size.X.Offset", "Size.Y.Offset",
+    "Offset.X", "Offset.Y", "Transparency",
+}
+
+-- Hint scan.
+--
+-- Each registry entry can carry a list of instance names that public
+-- scripts for that game reference. They are third-party and unverified:
+-- a name that appears in somebody else's script is a lead, not a fact.
+-- This walks PlayerGui, finds anything whose name contains one of those
+-- leads, and reports the real path plus the first channel that reads as
+-- a finite number. Nothing is adopted automatically.
+local function hintScan(hints)
+    local out = {}
+    if type(hints) ~= "table" or #hints == 0 then return out end
+
+    local lowered = {}
+    for _, h in ipairs(hints) do
+        if type(h) == "string" and #h >= 3 then
+            table.insert(lowered, string.lower(h))
+        end
+    end
+    if #lowered == 0 then return out end
+
+    local ok, descendants = pcall(function() return PlayerGui:GetDescendants() end)
+    if not ok or type(descendants) ~= "table" then return out end
+
+    -- A busy PlayerGui runs to thousands of instances; this is a button
+    -- press, not a frame, but it still gets a ceiling.
+    local scanned = 0
+    for _, inst in ipairs(descendants) do
+        scanned = scanned + 1
+        if scanned > 12000 or #out >= 40 then break end
+
+        local name = string.lower(inst.Name)
+        local hit = nil
+        for _, h in ipairs(lowered) do
+            if string.find(name, h, 1, true) then hit = h break end
+        end
+
+        if hit then
+            local path = guiPath(inst)
+            if path then
+                local channel, value = nil, nil
+                for _, ch in ipairs(HINT_CHANNELS) do
+                    local v = readChannel(inst, ch)
+                    if v ~= nil then channel, value = ch, v break end
+                end
+                table.insert(out, {
+                    path = path,
+                    class = inst.ClassName,
+                    hint = hit,
+                    channel = channel,
+                    value = value,
+                })
+            end
+        end
+    end
+
+    return out
 end
 
 local function refreshMeter()
@@ -6062,6 +6412,34 @@ function Tabs.buildFindTab()
         notify("Meter cleared.", "warn")
     end)
 
+    addButton(m, "SCAN KNOWN NAMES", function()
+        local hints = S.profile and S.profile.hints
+        if type(hints) ~= "table" or #hints == 0 then
+            notify("No names on file for this game.", "warn", 4)
+            return
+        end
+        local found = hintScan(hints)
+        if #found == 0 then
+            notify(string.format("%d name(s) tried, nothing in PlayerGui.",
+                   #hints), "warn", 5)
+            return
+        end
+        local lines = {}
+        for _, f in ipairs(found) do
+            table.insert(lines, string.format("%s  [%s]  %s %s",
+                f.path, f.class, f.channel or "no numeric channel",
+                f.value and string.format("= %.4f", f.value) or ""))
+        end
+        local text = table.concat(lines, "\n")
+        print("NOCTRA name scan:\n" .. text)
+        if type(setclipboard) == "function" then pcall(setclipboard, text) end
+        notify(string.format("%d match(es) — printed and copied. These are "
+               .. "leads from public scripts, not confirmed.", #found),
+               "good", 8)
+    end)
+
+    addNote(m, "SCAN KNOWN NAMES checks PlayerGui for instance names that public scripts for this game refer to. A match is a starting point for FIND METER, not a confirmed meter.")
+
     local listCard = addSection(cols[1], "Candidates")
     local listNote = addNote(listCard, "Run FIND METER, charging a shot while it captures.")
     local holder = Instance.new("Frame")
@@ -6217,6 +6595,22 @@ function Tabs.buildMiscTab()
     addToggle(h, "FPS", "hudFps")
     addToggle(h, "Ping", "hudPing")
     addToggle(h, "Target count", "hudTargets")
+
+    local t = addSection(cols[1], "Team")
+    addDropdown(t, "Source", "teamSource",
+        { "auto", "player", "teamcolor", "attribute", "value" })
+    addDropdown(t, "Unknown team", "teamUnknown", { "skip", "target" })
+    addTextField(t, "Attribute", "teamAttribute")
+    addTextField(t, "Value path", "teamValuePath")
+    R.teamSrc  = addReadout(t, "Answering source")
+    R.teamRead = addReadout(t, "Your team reads")
+
+    addButton(t, "TEAM PROBE", function()
+        Team.probeReport()
+        notify("Team probe written to the console and the clipboard.", "good", 6)
+    end)
+
+    addNote(t, "AUTO tries Player.Team, then TeamColor while you are not Neutral, then the attribute or value path pinned above, then probes attributes and ValueBase children named Team, Side, Squad and the rest. Whichever one answers is named in the readout. When nothing answers, SKIP refuses every target instead of treating an unreadable roster as an enemy roster - that silent pass is exactly what made the aimbot lock teammates. Run the probe, read what the game actually holds, pin it, and the check works.")
 
     local u = addSection(cols[2], "Utility")
     addToggle(u, "Anti-AFK", "antiAfk")
@@ -6417,6 +6811,14 @@ end
 local function updateReadouts()
     if not S.menuOpen then return end
     local cfg = CFG()
+    -- Read live rather than reporting the last aim pass, so the row is
+    -- honest even with the aimbot off.
+    local myKey, mySrc = Team.readLocalCached()
+    setReadout("teamSrc", myKey and (mySrc or "unknown") or "none",
+        myKey and THEME.good or THEME.bad)
+    setReadout("teamRead", myKey or "unreadable",
+        myKey and THEME.ice or THEME.bad)
+
 
     if S.packs.esp then
         setReadout("itemList", (#cfg.itemNames > 0)
@@ -6553,8 +6955,10 @@ local function updateReadouts()
     setReadout("cfgGame", S.profile.name)
     setReadout("cfgPlace", tostring(game.PlaceId))
     setReadout("cfgFile", Cfgio.configPath())
+    -- "partial" is now the only way a wrong profile can load: the name
+    -- matched a registry entry by substring rather than outright.
     setReadout("cfgMatched", tostring(S.matchedBy or "unknown"),
-        (S.matchedBy == "genre") and THEME.warn or THEME.good)
+        (S.matchedBy == "partial") and THEME.warn or THEME.good)
     local gs = S.genreScore
     setReadout("cfgGenre", gs
         and string.format("basketball %d  ·  shooter %d",
@@ -7068,298 +7472,6 @@ local function run(profile)
 end
 
 ----------------------------------------------------------------------
--- unsupported notice
---
--- A game with no profile gets a card that says so and stops. Loading a
--- generic profile into an unknown game looks like it worked and then
--- quietly does nothing, which costs more time than a clear refusal.
-----------------------------------------------------------------------
-
-local function showUnsupported(detectedName, profiles, onPick)
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "NoctraUnsupported"
-    gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true
-    gui.DisplayOrder = 9999
-
-    local parented = false
-    if type(gethui) == "function" then
-        parented = pcall(function() gui.Parent = gethui() end) and gui.Parent ~= nil
-    end
-    if not parented then
-        parented = pcall(function() gui.Parent = CoreGui end) and gui.Parent ~= nil
-    end
-    if not parented then gui.Parent = PlayerGui end
-
-    local card = Instance.new("Frame")
-    card.AnchorPoint = Vector2.new(0.5, 0.5)
-    card.Position = UDim2.new(0.5, 0, 0.5, 0)
-    card.Size = UDim2.new(0, 520, 0, 486)
-    card.BackgroundColor3 = THEME.bg
-    card.BorderSizePixel = 0
-    card.Parent = gui
-    corner(card, 14)
-    stroke(card, THEME.bad, 1, 0.2)
-
-    local grad = Instance.new("UIGradient")
-    grad.Color = ColorSequence.new(THEME.bg, THEME.bg2)
-    grad.Rotation = 90
-    grad.Parent = card
-
-    local bar = Instance.new("Frame")
-    bar.Size = UDim2.new(1, 0, 0, 48)
-    bar.BackgroundColor3 = THEME.panel
-    bar.BackgroundTransparency = 0.15
-    bar.BorderSizePixel = 0
-    bar.Parent = card
-    corner(bar, 14)
-
-    local barFoot = Instance.new("Frame")
-    barFoot.Size = UDim2.new(1, 0, 0, 14)
-    barFoot.Position = UDim2.new(0, 0, 1, -14)
-    barFoot.BackgroundColor3 = THEME.panel
-    barFoot.BackgroundTransparency = 0.15
-    barFoot.BorderSizePixel = 0
-    barFoot.Parent = bar
-
-    local barLine = Instance.new("Frame")
-    barLine.Size = UDim2.new(1, 0, 0, 1)
-    barLine.Position = UDim2.new(0, 0, 1, -1)
-    barLine.BackgroundColor3 = THEME.line
-    barLine.BorderSizePixel = 0
-    barLine.ZIndex = 5
-    barLine.Parent = bar
-
-    local diamond = Instance.new("Frame")
-    diamond.Size = UDim2.new(0, 12, 0, 12)
-    diamond.Position = UDim2.new(0, 20, 0.5, -6)
-    diamond.BackgroundColor3 = THEME.bad
-    diamond.BorderSizePixel = 0
-    diamond.Rotation = 45
-    diamond.ZIndex = 4
-    diamond.Parent = bar
-    corner(diamond, 3)
-
-    local title = label(bar, "NOCTRA", 16, THEME.text, Enum.Font.GothamBold)
-    title.Position = UDim2.new(0, 42, 0, 0)
-    title.Size = UDim2.new(0, 90, 1, 0)
-    title.ZIndex = 4
-
-    local sep = Instance.new("Frame")
-    sep.Size = UDim2.new(0, 1, 0, 18)
-    sep.Position = UDim2.new(0, 134, 0.5, -9)
-    sep.BackgroundColor3 = THEME.line2
-    sep.BorderSizePixel = 0
-    sep.ZIndex = 4
-    sep.Parent = bar
-
-    local tag = label(bar, "unsupported game", 12, THEME.bad)
-    tag.Position = UDim2.new(0, 146, 0, 0)
-    tag.Size = UDim2.new(0, 240, 1, 0)
-    tag.ZIndex = 4
-
-    local heading = label(card, "Sorry — this game isn't supported yet.", 13, THEME.text, Enum.Font.GothamBold)
-    heading.Position = UDim2.new(0, 20, 0, 62)
-    heading.Size = UDim2.new(1, -40, 0, 18)
-
-    local body = Instance.new("TextLabel")
-    body.BackgroundTransparency = 1
-    body.Position = UDim2.new(0, 20, 0, 84)
-    body.Size = UDim2.new(1, -40, 0, 32)
-    body.Font = Enum.Font.Gotham
-    body.TextSize = 11
-    body.TextColor3 = THEME.dim
-    body.TextXAlignment = Enum.TextXAlignment.Left
-    body.TextYAlignment = Enum.TextYAlignment.Top
-    body.TextWrapped = true
-    body.Text = string.format(
-        "Detected: %s   ·   universe %s\nIf this is one of the games below, pick it. The choice is saved and this game loads straight away next time.",
-        tostring(detectedName or "unknown"), tostring(game.GameId))
-    body.Parent = card
-
-    local function closeCard()
-        if gui and gui.Parent then gui:Destroy() end
-    end
-
-    ------------------------------------------------------------------
-    -- picker
-    --
-    -- A place name inside a game is not the game's name, so detection
-    -- can miss on a game that is in the list. One click binds this
-    -- universe to a profile and writes it to disk.
-    ------------------------------------------------------------------
-
-    local search = Instance.new("TextBox")
-    search.Position = UDim2.new(0, 20, 0, 124)
-    search.Size = UDim2.new(1, -40, 0, 28)
-    search.BackgroundColor3 = THEME.panel2
-    search.BorderSizePixel = 0
-    search.Font = Enum.Font.Gotham
-    search.TextSize = 11
-    search.TextColor3 = THEME.text
-    search.PlaceholderText = "type to filter the list"
-    search.PlaceholderColor3 = THEME.mute
-    search.TextXAlignment = Enum.TextXAlignment.Left
-    search.ClearTextOnFocus = false
-    search.Text = ""
-    search.Parent = card
-    corner(search, 7)
-    stroke(search, THEME.line2, 1, 0.3)
-
-    local searchPad = Instance.new("UIPadding")
-    searchPad.PaddingLeft = UDim.new(0, 10)
-    searchPad.Parent = search
-
-    local list = Instance.new("ScrollingFrame")
-    list.Position = UDim2.new(0, 20, 0, 162)
-    list.Size = UDim2.new(1, -40, 0, 258)
-    list.BackgroundColor3 = THEME.panel
-    list.BackgroundTransparency = 0.35
-    list.BorderSizePixel = 0
-    list.ScrollBarThickness = 3
-    list.ScrollBarImageColor3 = THEME.blue2
-    list.CanvasSize = UDim2.new(0, 0, 0, 0)
-    list.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    list.Parent = card
-    corner(list, 8)
-    stroke(list, THEME.line, 1, 0.4)
-
-    local listPad = Instance.new("UIPadding")
-    listPad.PaddingTop = UDim.new(0, 6)
-    listPad.PaddingBottom = UDim.new(0, 6)
-    listPad.PaddingLeft = UDim.new(0, 6)
-    listPad.PaddingRight = UDim.new(0, 6)
-    listPad.Parent = list
-
-    local listLayout = Instance.new("UIListLayout")
-    listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    listLayout.Padding = UDim.new(0, 3)
-    listLayout.Parent = list
-
-    local rows = {}
-    local picked = false
-
-    for i, profile in ipairs(profiles) do
-        local row = Instance.new("TextButton")
-        row.Size = UDim2.new(1, 0, 0, 28)
-        row.LayoutOrder = i
-        row.BackgroundColor3 = THEME.panel2
-        row.BackgroundTransparency = 0.25
-        row.BorderSizePixel = 0
-        row.AutoButtonColor = false
-        row.Font = Enum.Font.Gotham
-        row.TextSize = 11
-        row.TextColor3 = THEME.text
-        row.TextXAlignment = Enum.TextXAlignment.Left
-        row.Text = "   " .. profile.name
-        row.Parent = list
-        corner(row, 6)
-
-        local tagLabel = Instance.new("TextLabel")
-        tagLabel.AnchorPoint = Vector2.new(1, 0.5)
-        tagLabel.Position = UDim2.new(1, -10, 0.5, 0)
-        tagLabel.Size = UDim2.new(0, 90, 1, 0)
-        tagLabel.BackgroundTransparency = 1
-        tagLabel.Font = Enum.Font.Gotham
-        tagLabel.TextSize = 10
-        tagLabel.TextColor3 = THEME.mute
-        tagLabel.TextXAlignment = Enum.TextXAlignment.Right
-        tagLabel.Text = profile.kind
-        tagLabel.Parent = row
-
-        row.MouseEnter:Connect(function()
-            row.BackgroundColor3 = THEME.deep
-            row.TextColor3 = THEME.ice
-        end)
-        row.MouseLeave:Connect(function()
-            row.BackgroundColor3 = THEME.panel2
-            row.TextColor3 = THEME.text
-        end)
-        row.MouseButton1Click:Connect(function()
-            if picked then return end
-            picked = true
-            row.BackgroundColor3 = THEME.good
-            row.TextColor3 = THEME.bg
-            task.delay(0.15, closeCard)
-            task.spawn(function()
-                local ok, err = pcall(onPick, profile)
-                if not ok then warn("[noctra] load failed: " .. tostring(err)) end
-            end)
-        end)
-
-        table.insert(rows, { button = row, key = string.lower(profile.name) })
-    end
-
-    search:GetPropertyChangedSignal("Text"):Connect(function()
-        local q = string.lower(search.Text)
-        for _, entry in ipairs(rows) do
-            entry.button.Visible = (q == "") or (string.find(entry.key, q, 1, true) ~= nil)
-        end
-    end)
-
-    local close = Instance.new("TextButton")
-    close.AnchorPoint = Vector2.new(1, 1)
-    close.Position = UDim2.new(1, -20, 1, -16)
-    close.Size = UDim2.new(0, 86, 0, 26)
-    close.BackgroundColor3 = THEME.panel2
-    close.BorderSizePixel = 0
-    close.AutoButtonColor = false
-    close.Font = Enum.Font.GothamBold
-    close.TextSize = 11
-    close.TextColor3 = THEME.ice
-    close.Text = "CLOSE"
-    close.Parent = card
-    corner(close, 7)
-    local closeStroke = stroke(close, THEME.line2, 1, 0.3)
-
-    close.MouseEnter:Connect(function()
-        TweenService:Create(close, TweenInfo.new(0.12), { BackgroundColor3 = THEME.deep }):Play()
-        closeStroke.Color = THEME.blue2
-    end)
-    close.MouseLeave:Connect(function()
-        TweenService:Create(close, TweenInfo.new(0.12), { BackgroundColor3 = THEME.panel2 }):Play()
-        closeStroke.Color = THEME.line2
-    end)
-    close.MouseButton1Click:Connect(closeCard)
-
-    local copy = Instance.new("TextButton")
-    copy.AnchorPoint = Vector2.new(1, 1)
-    copy.Position = UDim2.new(1, -114, 1, -16)
-    copy.Size = UDim2.new(0, 132, 0, 26)
-    copy.BackgroundColor3 = THEME.panel2
-    copy.BorderSizePixel = 0
-    copy.AutoButtonColor = false
-    copy.Font = Enum.Font.GothamBold
-    copy.TextSize = 11
-    copy.TextColor3 = THEME.ice
-    copy.Text = "COPY GAME NAME"
-    copy.Parent = card
-    corner(copy, 7)
-    local copyStroke = stroke(copy, THEME.line2, 1, 0.3)
-
-    copy.MouseEnter:Connect(function()
-        TweenService:Create(copy, TweenInfo.new(0.12), { BackgroundColor3 = THEME.deep }):Play()
-        copyStroke.Color = THEME.blue2
-    end)
-    copy.MouseLeave:Connect(function()
-        TweenService:Create(copy, TweenInfo.new(0.12), { BackgroundColor3 = THEME.panel2 }):Play()
-        copyStroke.Color = THEME.line2
-    end)
-    copy.MouseButton1Click:Connect(function()
-        if type(setclipboard) == "function" then
-            setclipboard(tostring(detectedName or ""))
-            copy.Text = "COPIED"
-        else
-            copy.Text = "NO CLIPBOARD"
-        end
-    end)
-
-    -- long enough to read 34 names and pick one, not so long it sits
-    -- there forever if you walked away
-    task.delay(180, closeCard)
-end
-
-----------------------------------------------------------------------
 -- pack sets
 ----------------------------------------------------------------------
 
@@ -7375,11 +7487,20 @@ local PACKS = {
 -- which tabs get built, defaults are starting values only. Nothing here
 -- claims anything about a game's internals: every build-specific field
 -- stays UNSET until a discovery tool on the FIND tab fills it.
+--
+-- universe is game.GameId. Every id below was read back from
+-- https://games.roblox.com/v1/games?universeIds=<id> on 2026-12-16 and
+-- the name it returned was checked against the entry's name. It is the
+-- only identifier in here that the game cannot change: every one of
+-- these experiences is currently running a seasonal title such as
+-- "[🎄CHRISTMAS] Arcade Basketball 🏀" or "[Season 7] Highschool Hoops",
+-- so name matching is a fallback now, not the primary route.
 ----------------------------------------------------------------------
 
-local function basketball(name, slug)
+local function basketball(name, slug, universe)
     return {
-        name = name, slug = slug, kind = "basketball", packs = PACKS.timing,
+        name = name, slug = slug, universe = universe,
+        kind = "basketball", packs = PACKS.timing,
         defaults = {
             timingEnabled = false,
             timingRequireHold = true,
@@ -7401,9 +7522,10 @@ local function basketball(name, slug)
     }
 end
 
-local function hood(name, slug)
+local function hood(name, slug, universe)
     return {
-        name = name, slug = slug, kind = "hood", packs = PACKS.combat,
+        name = name, slug = slug, universe = universe,
+        kind = "hood", packs = PACKS.combat,
         defaults = {
             espEnabled = true,
             espHealthBar = true,
@@ -7422,8 +7544,8 @@ local function hood(name, slug)
     }
 end
 
-local function shooter(name, slug)
-    local p = hood(name, slug)
+local function shooter(name, slug, universe)
+    local p = hood(name, slug, universe)
     p.kind = "shooter"
     p.defaults.espTeamCheck = true
     p.defaults.aimTeamCheck = true
@@ -7432,43 +7554,45 @@ local function shooter(name, slug)
     return p
 end
 
+-- Eyeso Basketball, Hoop Heroes, Motion Basketball and Xtreme Hoopz are
+-- deliberately absent. They carried no universe id and no thumbnail in
+-- the site config, and on 2026-12-16 a Roblox search returned no
+-- experience under any of those names. Four games out, 32 in.
 local REGISTRY = {
-    basketball("Playground Basketball",    "playground_basketball"),
-    basketball("Above The Rim",            "above_the_rim"),
-    basketball("Arcade Basketball",        "arcade_basketball"),
-    basketball("Doodle Basketball",        "doodle_basketball"),
-    basketball("Eyeso Basketball",         "eyeso_basketball"),
-    basketball("High School Hoops",        "high_school_hoops"),
-    basketball("Hoop Heroes",              "hoop_heroes"),
-    basketball("Hoop Nation",              "hoop_nation"),
-    basketball("Midnight Hoopz",           "midnight_hoopz"),
-    basketball("Motion Basketball",        "motion_basketball"),
-    basketball("NBA Champions Basketball", "nba_champions"),
-    basketball("Practical Basketball",     "practical_basketball"),
-    basketball("Precise Basketball",       "precise_basketball"),
-    basketball("Sequence Basketball",      "sequence_basketball"),
-    basketball("Xtreme Basketball",        "xtreme_basketball"),
-    basketball("Xtreme Hoopz",             "xtreme_hoopz"),
-    basketball("Ragdoll Soccer",           "ragdoll_soccer"),
+    basketball("Playground Basketball",    "playground_basketball", 6260656796),
+    basketball("Above The Rim",            "above_the_rim",         7849427635),
+    basketball("Arcade Basketball",        "arcade_basketball",     7884563721),
+    basketball("Doodle Basketball",        "doodle_basketball",     10771081056),
+    basketball("High School Hoops",        "high_school_hoops",     4810910714),
+    basketball("Hoop Nation",              "hoop_nation",           5370286620),
+    basketball("Midnight Hoopz",           "midnight_hoopz",        9925603818),
+    basketball("NBA Champions Basketball", "nba_champions",         9032167172),
+    basketball("Practical Basketball",     "practical_basketball",  7529591378),
+    basketball("Precise Basketball",       "precise_basketball",    10766644024),
+    basketball("Sequence Basketball",      "sequence_basketball",   10476380360),
+    basketball("Xtreme Basketball",        "xtreme_basketball",     9201754887),
+    basketball("Ragdoll Soccer",           "ragdoll_soccer",        10770730129),
 
-    hood("BlockSpin",                      "blockspin"),
-    hood("Cali Streets",                   "cali_streets"),
-    hood("Chicago Life",                   "chicago_life"),
-    hood("Hood Rivals",                    "hood_rivals"),
-    hood("Realistic Hood Testing",         "realistic_hood_testing"),
-    hood("RH2 The Journey",                "rh2_the_journey"),
-    hood("SevenM Hood Testing",            "sevenm_hood_testing"),
-    hood("South London Remastered",        "south_london_remastered"),
-    hood("Street Life",                    "street_life"),
-    hood("Tha Bronx 3",                    "tha_bronx_3"),
-    hood("Vice City 2",                    "vice_city_2"),
-    hood("Wizard Alchemy",                 "wizard_alchemy"),
+    hood("BlockSpin",                      "blockspin",             6765805766),
+    hood("Cali Streets",                   "cali_streets",          7249676100),
+    hood("Philly Streetz 2",               "philly_streetz_2",      6858584271),
+    hood("Chicago Life",                   "chicago_life",          7603386264),
+    hood("Hood Rivals",                    "hood_rivals",           10648640958),
+    hood("Realistic Hood Testing",         "realistic_hood_testing", 4444526080),
+    hood("RH2 The Journey",                "rh2_the_journey",       2459091562),
+    hood("SevenM Hood Testing",            "sevenm_hood_testing",   10630620554),
+    hood("South London Remastered",        "south_london_remastered", 7428819247),
+    hood("Street Life",                    "street_life",           6726637224),
+    hood("Tha Bronx 3",                    "tha_bronx_3",           10737656087),
+    hood("Vice City 2",                    "vice_city_2",           9112256336),
+    hood("Wizard Alchemy",                 "wizard_alchemy",        10006104044),
 
-    shooter("Cali Shootout",               "cali_shootout"),
-    shooter("Killstreak",                  "killstreak"),
-    shooter("One Tap Pistols",             "one_tap_pistols"),
-    shooter("Tribes 3v3",                  "tribes_3v3"),
-    shooter("Urban Reload",                "urban_reload"),
+    shooter("Cali Shootout",               "cali_shootout",         4263576532),
+    shooter("Flag Football",               "flag_football",         8558141897),
+    shooter("Killstreak",                  "killstreak",            10112019404),
+    shooter("One Tap Pistols",             "one_tap_pistols",       10765763629),
+    shooter("Tribes 3v3",                  "tribes_3v3",            10768498581),
+    shooter("Urban Reload",                "urban_reload",          10769552054),
 }
 
 ----------------------------------------------------------------------
@@ -7520,6 +7644,17 @@ function Detect.saveBinding(universeId, slug)
     local encoded
     if not pcall(function() encoded = HttpService:JSONEncode(map) end) then return false end
     return (pcall(writefile, BINDINGS_FILE, encoded))
+end
+
+-- game.GameId is the universe the client is connected to. It is the same
+-- number in the lobby, on the court and in a private gym, and it does not
+-- move when the developer renames the experience for a season.
+function Detect.profileByUniverse(universeId)
+    if type(universeId) ~= "number" or universeId == 0 then return nil end
+    for _, p in ipairs(REGISTRY) do
+        if p.universe == universeId then return p end
+    end
+    return nil
 end
 
 function Detect.profileBySlug(slug)
@@ -7637,19 +7772,26 @@ function Detect.resolveProfile()
         if profile then return profile, "bound", "saved binding", shown or profile.name end
     end
 
+    -- The universe id is exact and cannot be renamed, so it is tried
+    -- before any name. Every name in this registry is currently wrapped
+    -- in seasonal decoration on the live game.
+    local byUniverse = Detect.profileByUniverse(game.GameId)
+    if byUniverse then
+        return byUniverse, "universe", "game.GameId", shown or byUniverse.name
+    end
+
     for _, candidate in ipairs(candidates) do
         local profile, how = Detect.matchName(candidate.name)
         if profile then return profile, how, candidate.source, candidate.name end
     end
 
-    -- No name matched. Read the world instead of giving up: a basketball
-    -- game and a shooter leave different words all over their instances.
-    local genre, evidence, score = Detect.genre()
+    -- No name matched. The world scan still runs, because its evidence is
+    -- what the kick message reports, but it can no longer start the script:
+    -- a game outside the registry is not supported, and a generic profile
+    -- loaded into one looks like it worked and then does nothing.
+    local _, evidence, score = Detect.genre()
     Detect.lastEvidence = evidence
     Detect.lastScore = score
-    if genre then
-        return Detect.generic(genre, shown), "genre", "world scan", shown
-    end
 
     return nil, "none", "none", shown
 end
@@ -7761,24 +7903,6 @@ function Detect.genre()
     return nil, {}, score
 end
 
--- The generic profiles are the same builders the registry uses, so an
--- auto-detected game gets the identical tab set and defaults a named
--- one would. Only the label and the slug differ.
-function Detect.generic(genre, detectedName)
-    local shown = (type(detectedName) == "string" and detectedName ~= "")
-        and detectedName or "Unknown game"
-
-    local profile
-    if genre == "basketball" then
-        profile = basketball(shown, "generic_basketball")
-    else
-        profile = shooter(shown, "generic_shooter")
-    end
-
-    profile.auto = true
-    return profile
-end
-
 function Detect.evidenceText(words, score)
     local shortList = {}
     for i = 1, math.min(#words, 6) do shortList[i] = words[i] end
@@ -7837,18 +7961,6 @@ local function start(profile, detected, matchedBy, source)
     ENV.Noctra.genreScore = Detect.lastScore
     ENV.Noctra.genreEvidence = Detect.lastEvidence
 
-    -- Say out loud that this was a guess from the world and not a named
-    -- profile, and say what decided it. A silent fallback is how you end
-    -- up tuning a game the script never actually recognised.
-    if matchedBy == "genre" then
-        notify("No name matched. Loaded the generic "
-            .. tostring(profile.kind) .. " profile from a world scan: "
-            .. Detect.evidenceText(Detect.lastEvidence or {},
-                Detect.lastScore or { basketball = 0, shooter = 0 })
-            .. ". Every offset is still UNSET — use FIND, or pick the real "
-            .. "game from CONFIG if it is in the list.", "warn", 16)
-    end
-
     -- picked the wrong one? clear it and run the script again
     ENV.Noctra.clearBinding = function()
         if type(writefile) ~= "function" then return false end
@@ -7867,32 +7979,403 @@ local function start(profile, detected, matchedBy, source)
     return instance
 end
 
-local profile, matchedBy, source, detected = Detect.resolveProfile()
+----------------------------------------------------------------------
+-- caution card
+--
+-- Rebuilt one to one from the reference screenshot: crescent mark, bold
+-- lead sentence, dimmer second paragraph, two checkboxes, Cancel next to a
+-- wider Continue that stays disabled until "I understand" is ticked.
+--
+-- [palette | provenance: reference screenshot | source: Olivia, 2026-12-16
+--  | eyeballed, not sampled] The reference runs its own colours rather than
+-- the Noctra palette, so they live here as literals instead of reaching
+-- into THEME. Every one is read off the image; none is a brand value I
+-- looked up. No backdrop scrim is drawn because the reference crop shows
+-- none behind the card.
+--
+-- The clips were not readable here - this machine has no video decoder, so
+-- the card is built from the stills alone.
+----------------------------------------------------------------------
 
-if profile then
-    return start(profile, detected, matchedBy, source)
+local Caution = {
+    path     = "noctra/caution.json",
+    bg       = Color3.fromRGB(23, 26, 36),
+    edge     = Color3.fromRGB(44, 49, 64),
+    title    = Color3.fromRGB(240, 242, 248),
+    mark     = Color3.fromRGB(150, 162, 196),
+    strong   = Color3.fromRGB(236, 239, 246),
+    body     = Color3.fromRGB(205, 210, 224),
+    faint    = Color3.fromRGB(132, 139, 160),
+    boxOff   = Color3.fromRGB(42, 47, 61),
+    boxEdge  = Color3.fromRGB(60, 66, 84),
+    boxOn    = Color3.fromRGB(96, 125, 210),
+    boxLabel = Color3.fromRGB(226, 230, 240),
+    cancel   = Color3.fromRGB(33, 37, 49),
+    cancelE  = Color3.fromRGB(56, 62, 80),
+    cancelT  = Color3.fromRGB(225, 229, 240),
+    goOn     = Color3.fromRGB(150, 171, 233),
+    goOnT    = Color3.fromRGB(23, 29, 46),
+    goOff    = Color3.fromRGB(63, 72, 100),
+    goOffT   = Color3.fromRGB(140, 148, 172),
+}
+
+function Caution.fileApi()
+    return type(writefile) == "function"
+       and type(readfile) == "function"
+       and type(isfile) == "function"
 end
 
-local names = Detect.supportedList()
-local text = string.format(
-    "NOCTRA — no profile matched.\n"
-    .. "  read as   %s\n"
-    .. "  universe  %d\n"
-    .. "  place     %d\n\n"
-    .. "A place inside a game has its own name, so this can miss on a game that IS\n"
-    .. "supported. Pick it from the card and the choice is saved for this universe.\n\n"
-    .. "%d supported games:\n  %s",
-    tostring(detected or "unknown"), game.GameId, game.PlaceId,
-    #names, table.concat(names, "\n  "))
+function Caution.shouldSkip()
+    if not Caution.fileApi() then return false end
+    if not isfile(Caution.path) then return false end
+    local ok, raw = pcall(readfile, Caution.path)
+    if not ok or type(raw) ~= "string" then return false end
+    local decoded
+    local decodedOk = pcall(function()
+        decoded = HttpService:JSONDecode(raw)
+    end)
+    if not decodedOk or type(decoded) ~= "table" then return false end
+    return decoded.skip == true
+end
 
-warn(text)
-if type(setclipboard) == "function" then pcall(setclipboard, text) end
+function Caution.remember()
+    if not Caution.fileApi() then return false end
+    if type(isfolder) == "function" and type(makefolder) == "function" then
+        if not isfolder("noctra") then pcall(makefolder, "noctra") end
+    end
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode({ skip = true })
+    end)
+    if not ok then return false end
+    return (pcall(writefile, Caution.path, encoded))
+end
 
-local started = false
+-- Crescent: a filled disc with a second disc in the card's own colour
+-- punched out of it, offset up and right. No image asset, nothing to go
+-- missing on an account that cannot load one.
+function Caution.crescent(parent, size)
+    local holder = Instance.new("Frame")
+    holder.BackgroundTransparency = 1
+    holder.Size = UDim2.new(0, size, 0, size)
+    holder.Parent = parent
 
-pcall(showUnsupported, detected, Detect.sortedProfiles(), function(chosen)
-    if started then return end
-    started = true
-    local saved = Detect.saveBinding(game.GameId, chosen.slug)
-    start(chosen, detected, saved and "picked, saved" or "picked", "picker")
-end)
+    local disc = Instance.new("Frame")
+    disc.Size = UDim2.new(1, 0, 1, 0)
+    disc.BackgroundColor3 = Caution.mark
+    disc.BorderSizePixel = 0
+    disc.Parent = holder
+    corner(disc, math.floor(size / 2))
+
+    local bite = Instance.new("Frame")
+    bite.Size = UDim2.new(1, -2, 1, -2)
+    bite.Position = UDim2.new(0, math.floor(size * 0.34), 0, -math.floor(size * 0.20))
+    bite.BackgroundColor3 = Caution.bg
+    bite.BorderSizePixel = 0
+    bite.ZIndex = 2
+    bite.Parent = holder
+    corner(bite, math.floor(size / 2))
+
+    return holder
+end
+
+function Caution.checkbox(parent, y, text, startOn, onChange)
+    local row = Instance.new("TextButton")
+    row.BackgroundTransparency = 1
+    row.Position = UDim2.new(0, 0, 0, y)
+    row.Size = UDim2.new(1, 0, 0, 22)
+    row.AutoButtonColor = false
+    row.Text = ""
+    row.Parent = parent
+
+    local box = Instance.new("Frame")
+    box.AnchorPoint = Vector2.new(0, 0.5)
+    box.Position = UDim2.new(0, 0, 0.5, 0)
+    box.Size = UDim2.new(0, 16, 0, 16)
+    box.BackgroundColor3 = Caution.boxOff
+    box.BorderSizePixel = 0
+    box.Parent = row
+    corner(box, 4)
+    local boxEdge = stroke(box, Caution.boxEdge, 1, 0)
+
+    local tickA = Instance.new("Frame")
+    tickA.AnchorPoint = Vector2.new(0.5, 0.5)
+    tickA.Position = UDim2.new(0.5, -2, 0.5, 2)
+    tickA.Size = UDim2.new(0, 2, 0, 6)
+    tickA.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    tickA.BorderSizePixel = 0
+    tickA.Rotation = -45
+    tickA.ZIndex = 3
+    tickA.Visible = false
+    tickA.Parent = box
+
+    local tickB = Instance.new("Frame")
+    tickB.AnchorPoint = Vector2.new(0.5, 0.5)
+    tickB.Position = UDim2.new(0.5, 2, 0.5, 0)
+    tickB.Size = UDim2.new(0, 2, 0, 10)
+    tickB.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    tickB.BorderSizePixel = 0
+    tickB.Rotation = 45
+    tickB.ZIndex = 3
+    tickB.Visible = false
+    tickB.Parent = box
+
+    local caption = Instance.new("TextLabel")
+    caption.BackgroundTransparency = 1
+    caption.Position = UDim2.new(0, 26, 0, 0)
+    caption.Size = UDim2.new(1, -26, 1, 0)
+    caption.Font = Enum.Font.Gotham
+    caption.TextSize = 13
+    caption.TextColor3 = Caution.boxLabel
+    caption.TextXAlignment = Enum.TextXAlignment.Left
+    caption.Text = text
+    caption.Parent = row
+
+    local on = startOn and true or false
+
+    local function paint()
+        box.BackgroundColor3 = on and Caution.boxOn or Caution.boxOff
+        boxEdge.Color = on and Caution.boxOn or Caution.boxEdge
+        tickA.Visible = on
+        tickB.Visible = on
+    end
+
+    row.MouseButton1Click:Connect(function()
+        on = not on
+        paint()
+        if onChange then onChange(on) end
+    end)
+
+    paint()
+    if onChange then onChange(on) end
+    return row
+end
+
+function Caution.show(onContinue, onCancel)
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "NoctraCaution"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 10000
+
+    local parented = false
+    if type(gethui) == "function" then
+        parented = pcall(function() gui.Parent = gethui() end) and gui.Parent ~= nil
+    end
+    if not parented then
+        parented = pcall(function() gui.Parent = CoreGui end) and gui.Parent ~= nil
+    end
+    if not parented then gui.Parent = PlayerGui end
+
+    local card = Instance.new("Frame")
+    card.AnchorPoint = Vector2.new(0.5, 0.5)
+    card.Position = UDim2.new(0.5, 0, 0.5, 0)
+    card.Size = UDim2.new(0, 384, 0, 292)
+    card.BackgroundColor3 = Caution.bg
+    card.BorderSizePixel = 0
+    card.Parent = gui
+    corner(card, 14)
+    stroke(card, Caution.edge, 1, 0)
+
+    local pad = Instance.new("Frame")
+    pad.BackgroundTransparency = 1
+    pad.Position = UDim2.new(0, 22, 0, 20)
+    pad.Size = UDim2.new(1, -44, 1, -40)
+    pad.Parent = card
+
+    Caution.crescent(pad, 17)
+
+    local heading = Instance.new("TextLabel")
+    heading.BackgroundTransparency = 1
+    heading.Position = UDim2.new(0, 28, 0, -2)
+    heading.Size = UDim2.new(1, -28, 0, 22)
+    heading.Font = Enum.Font.GothamBold
+    heading.TextSize = 17
+    heading.TextColor3 = Caution.title
+    heading.TextXAlignment = Enum.TextXAlignment.Left
+    heading.Text = "Use with caution"
+    heading.Parent = pad
+
+    local strongHex = string.format("#%02X%02X%02X",
+        round(Caution.strong.R * 255),
+        round(Caution.strong.G * 255),
+        round(Caution.strong.B * 255))
+
+    local lead = Instance.new("TextLabel")
+    lead.BackgroundTransparency = 1
+    lead.Position = UDim2.new(0, 0, 0, 34)
+    lead.Size = UDim2.new(1, 0, 0, 44)
+    lead.Font = Enum.Font.Gotham
+    lead.TextSize = 13
+    lead.TextColor3 = Caution.body
+    lead.TextXAlignment = Enum.TextXAlignment.Left
+    lead.TextYAlignment = Enum.TextYAlignment.Top
+    lead.TextWrapped = true
+    lead.RichText = true
+    lead.Text = "<font color=\"" .. strongHex .. "\"><b>Please use an alt account</b></font>"
+        .. " when exploiting. <font color=\"" .. strongHex
+        .. "\"><b>ALL scripts are bannable</b></font>, free or paid."
+    lead.Parent = pad
+
+    local sub = Instance.new("TextLabel")
+    sub.BackgroundTransparency = 1
+    sub.Position = UDim2.new(0, 0, 0, 84)
+    sub.Size = UDim2.new(1, 0, 0, 40)
+    sub.Font = Enum.Font.Gotham
+    sub.TextSize = 12
+    sub.TextColor3 = Caution.faint
+    sub.TextXAlignment = Enum.TextXAlignment.Left
+    sub.TextYAlignment = Enum.TextYAlignment.Top
+    sub.TextWrapped = true
+    sub.Text = "If you get banned, don't say I didn't warn you. "
+        .. "Do you wish to continue using this script?"
+    sub.Parent = pad
+
+    local understood = false
+    local hideNext   = false
+    local answered   = false
+
+    local goBtn = Instance.new("TextButton")
+
+    local function paintGo()
+        goBtn.BackgroundColor3 = understood and Caution.goOn or Caution.goOff
+        goBtn.TextColor3       = understood and Caution.goOnT or Caution.goOffT
+    end
+
+    Caution.checkbox(pad, 132, "I understand", false, function(on)
+        understood = on
+        paintGo()
+    end)
+
+    Caution.checkbox(pad, 160, "Don't show this again", false, function(on)
+        hideNext = on
+    end)
+
+    local function close()
+        if gui then
+            pcall(function() gui:Destroy() end)
+            gui = nil
+        end
+    end
+
+    local cancelBtn = Instance.new("TextButton")
+    cancelBtn.Position = UDim2.new(0, 0, 0, 200)
+    cancelBtn.Size = UDim2.new(0.45, -5, 0, 38)
+    cancelBtn.BackgroundColor3 = Caution.cancel
+    cancelBtn.BorderSizePixel = 0
+    cancelBtn.AutoButtonColor = false
+    cancelBtn.Font = Enum.Font.GothamMedium
+    cancelBtn.TextSize = 13
+    cancelBtn.TextColor3 = Caution.cancelT
+    cancelBtn.Text = "Cancel"
+    cancelBtn.Parent = pad
+    corner(cancelBtn, 8)
+    stroke(cancelBtn, Caution.cancelE, 1, 0)
+
+    goBtn.Position = UDim2.new(0.45, 5, 0, 200)
+    goBtn.Size = UDim2.new(0.55, -5, 0, 38)
+    goBtn.BorderSizePixel = 0
+    goBtn.AutoButtonColor = false
+    goBtn.Font = Enum.Font.GothamBold
+    goBtn.TextSize = 13
+    goBtn.Text = "Continue"
+    goBtn.Parent = pad
+    corner(goBtn, 8)
+    paintGo()
+
+    cancelBtn.MouseButton1Click:Connect(function()
+        if answered then return end
+        answered = true
+        close()
+        if onCancel then onCancel() end
+    end)
+
+    goBtn.MouseButton1Click:Connect(function()
+        if answered then return end
+        if not understood then return end
+        answered = true
+        if hideNext then Caution.remember() end
+        close()
+        if onContinue then onContinue() end
+    end)
+
+    return gui
+end
+
+
+----------------------------------------------------------------------
+-- boot
+--
+-- The card runs before detection, so Cancel costs nothing: no profile is
+-- resolved, no GUI is built, no connection is made, and the unsupported
+-- kick is never reached.
+--
+-- Wrapping the tail in a function also moves names and report off the
+-- chunk, which buys back the register slots the Team and Caution tables
+-- take. This file is still one chunk and Lua still caps those at 200.
+----------------------------------------------------------------------
+
+local function beginLoad()
+    local profile, matchedBy, source, detected = Detect.resolveProfile()
+
+    if profile then
+        start(profile, detected, matchedBy, source)
+        return
+    end
+
+    ------------------------------------------------------------------
+    -- unsupported game
+    --
+    -- Nothing outside the registry runs. The console line keeps the
+    -- detail for a bug report; the kick carries the short message,
+    -- because a kick dialog is the only text certain to be read.
+    ------------------------------------------------------------------
+
+    local names = Detect.supportedList()
+    local report = string.format(
+        "NOCTRA — unsupported game.\n"
+        .. "  read as   %s\n"
+        .. "  universe  %d\n"
+        .. "  place     %d\n"
+        .. "  evidence  %s\n\n"
+        .. "A place inside a game carries its own name, so a supported game can read\n"
+        .. "wrong here. Run it again in the main place, or bind the universe first with\n"
+        .. "  getgenv().Noctra.bind(\"slug\")\n\n"
+        .. "%d supported games:\n  %s",
+        tostring(detected or "unknown"), game.GameId, game.PlaceId,
+        Detect.evidenceText(Detect.lastEvidence or {},
+            Detect.lastScore or { basketball = 0, shooter = 0 }),
+        #names, table.concat(names, "\n  "))
+
+    warn(report)
+    if type(setclipboard) == "function" then pcall(setclipboard, report) end
+
+    -- The binding helpers live on start()'s path, which is not taken here, so
+    -- they are published now: without them there is no way to recover a game
+    -- that reads wrong except editing the script.
+    ENV.Noctra = ENV.Noctra or {}
+    ENV.Noctra.detected = detected or "unknown"
+    ENV.Noctra.universeId = game.GameId
+    ENV.Noctra.supported = Detect.supportedList
+    ENV.Noctra.bind = function(slug)
+        if not Detect.profileBySlug(slug) then return false end
+        return Detect.saveBinding(game.GameId, slug)
+    end
+
+    -- Short delay so warn() and the clipboard copy land before the client
+    -- tears down.
+    task.delay(0.25, function()
+        pcall(function() LocalPlayer:Kick("sorry this game isnt supported") end)
+    end)
+end
+
+if Caution.shouldSkip() then
+    beginLoad()
+else
+    local shown = pcall(Caution.show, beginLoad, function()
+        warn("[noctra] cancelled at the caution card - nothing loaded")
+    end)
+    if not shown then beginLoad() end
+end
+
+return nil
