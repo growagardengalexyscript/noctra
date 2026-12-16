@@ -1,6 +1,6 @@
 --[[
     NOCTRA                                                           v1.1.0
-    One script, 34 games. Engine, GUI, registry and detection in one file.
+    One xscript, 34 games. Engine, GUI, registry and detection in one file.
 
         loadstring(readfile("noctra.lua"))()
 
@@ -1349,7 +1349,6 @@ local function buildGui(gameLabel)
     main.BackgroundColor3 = THEME.bg
     main.BorderSizePixel = 0
     main.ClipsDescendants = true
-    main.ZIndex = 2
     main.Parent = gui
     corner(main, 16)
     stroke(main, THEME.line2, 1, 0.25)
@@ -1589,58 +1588,16 @@ local function buildGui(gameLabel)
     topBar.BackgroundTransparency = 1
     topBar.Parent = content
 
-    local search = Instance.new("TextBox")
-    search.Name = "Search"
-    search.Position = UDim2.new(0, 24, 0, 18)
-    search.Size = UDim2.new(1, -116, 0, 34)
-    search.BackgroundColor3 = THEME.panel
-    search.BackgroundTransparency = 0.2
-    search.BorderSizePixel = 0
-    search.Font = Enum.Font.Gotham
-    search.TextSize = 12
-    search.TextColor3 = THEME.text
-    search.PlaceholderText = "search for functions"
-    search.PlaceholderColor3 = THEME.mute
-    search.TextXAlignment = Enum.TextXAlignment.Left
-    search.ClearTextOnFocus = false
-    search.Text = ""
-    search.Parent = topBar
-    corner(search, 9)
-    local searchStroke = stroke(search, THEME.line, 1, 0.4)
+    -- The search box used to sit here. It is gone; the header now names
+    -- the game and the profile driving it, which is the thing worth
+    -- reading at a glance.
+    local topTitle = label(topBar, "", 16, THEME.text, Enum.Font.GothamBold)
+    topTitle.Position = UDim2.new(0, 24, 0, 16)
+    topTitle.Size = UDim2.new(1, -116, 0, 21)
 
-    local searchPad = Instance.new("UIPadding")
-    searchPad.PaddingLeft = UDim.new(0, 34)
-    searchPad.PaddingRight = UDim.new(0, 12)
-    searchPad.Parent = search
-
-    local searchRing = Instance.new("Frame")
-    searchRing.AnchorPoint = Vector2.new(0, 0.5)
-    searchRing.Position = UDim2.new(0, 12, 0.5, -1)
-    searchRing.Size = UDim2.new(0, 10, 0, 10)
-    searchRing.BackgroundTransparency = 1
-    searchRing.ZIndex = 4
-    searchRing.Parent = search
-    corner(searchRing, 5)
-    local searchRingStroke = stroke(searchRing, THEME.mute, 1.4, 0)
-
-    local searchStem = Instance.new("Frame")
-    searchStem.AnchorPoint = Vector2.new(0.5, 0.5)
-    searchStem.Position = UDim2.new(0, 24, 0.5, 5)
-    searchStem.Size = UDim2.new(0, 1.6, 0, 6)
-    searchStem.Rotation = -45
-    searchStem.BackgroundColor3 = THEME.mute
-    searchStem.BorderSizePixel = 0
-    searchStem.ZIndex = 4
-    searchStem.Parent = search
-
-    search.Focused:Connect(function()
-        searchStroke.Color = THEME.blue2
-        searchStroke.Transparency = 0.1
-    end)
-    search.FocusLost:Connect(function()
-        searchStroke.Color = THEME.line
-        searchStroke.Transparency = 0.4
-    end)
+    local topSub = label(topBar, "", 11, THEME.dim)
+    topSub.Position = UDim2.new(0, 25, 0, 37)
+    topSub.Size = UDim2.new(1, -116, 0, 14)
 
     local gearBtn = Instance.new("TextButton")
     gearBtn.Name = "Gear"
@@ -1662,6 +1619,14 @@ local function buildGui(gameLabel)
         else
             piece.BackgroundColor3 = THEME.dim
         end
+    end
+
+    -- Above the drag strip, or the strip swallows the click. Done by
+    -- hand because liftZ is declared further down and is not in scope
+    -- inside this function.
+    gearBtn.ZIndex = 3
+    for _, d in ipairs(gearBtn:GetDescendants()) do
+        if d:IsA("GuiObject") then d.ZIndex = 3 end
     end
 
     local subBarHost = Instance.new("Frame")
@@ -1715,7 +1680,9 @@ local function buildGui(gameLabel)
     dragStrip.BackgroundTransparency = 1
     dragStrip.AutoButtonColor = false
     dragStrip.Text = ""
-    dragStrip.ZIndex = 0
+    -- Level with the window rather than under it: at ZIndex 0 the window
+    -- background renders over the strip and it never sees a click.
+    dragStrip.ZIndex = 1
     dragStrip.Parent = topBar
 
     local function beginDrag(input)
@@ -1750,7 +1717,7 @@ local function buildGui(gameLabel)
         main = main, navHost = navHost, pageHost = pageHost,
         subBarHost = subBarHost, overlay = overlay,
         status = statusText, watermark = watermark,
-        search = search, gear = gearBtn,
+        topTitle = topTitle, topSub = topSub, gear = gearBtn,
         profileName = profileName, profileKind = profileKind,
         timingBar = timingBar, timingFill = timingFill,
         timingWindow = timingWindow, timingMarker = timingMarker,
@@ -2148,130 +2115,6 @@ local function addSection(parent, titleText, glyphName)
     return body
 end
 
-----------------------------------------------------------------------
--- function search
---
--- Walks the finished menu once and indexes every row by the text it
--- shows. Typing hides rows that do not match, hides cards left empty,
--- and hides tabs and sub-tabs with nothing in them.
-----------------------------------------------------------------------
-
-local searchRows, searchCards = {}, {}
-
-local function rowText(row)
-    if (row:IsA("TextButton") or row:IsA("TextLabel")) and row.Text ~= "" then
-        return row.Text
-    end
-    for _, d in ipairs(row:GetDescendants()) do
-        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" then
-            return d.Text
-        end
-    end
-    return ""
-end
-
-local function buildSearchIndex()
-    searchRows, searchCards = {}, {}
-
-    for _, tabName in ipairs(S.tabOrder) do
-        local tab = S.tabs[tabName]
-        if tab then
-            for _, subName in ipairs(tab.subOrder) do
-                local sub = tab.subs[subName]
-                for _, col in ipairs(sub.columns) do
-                    for _, card in ipairs(col:GetChildren()) do
-                        if card:IsA("Frame") and string.sub(card.Name, 1, 5) == "Card_" then
-                            local entry = {
-                                card = card, tab = tabName, sub = subName,
-                                title = string.lower(string.sub(card.Name, 6)),
-                                rows = {},
-                            }
-                            local body = card:FindFirstChild("Body")
-                            if body then
-                                for _, row in ipairs(body:GetChildren()) do
-                                    if row:IsA("GuiObject") then
-                                        local r = { row = row, text = string.lower(rowText(row)) }
-                                        table.insert(entry.rows, r)
-                                        table.insert(searchRows, r)
-                                    end
-                                end
-                            end
-                            table.insert(searchCards, entry)
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-
-local function applySearch(query)
-    local q = string.lower(query or "")
-
-    if q == "" then
-        for _, r in ipairs(searchRows) do r.row.Visible = true end
-        for _, c in ipairs(searchCards) do c.card.Visible = true end
-        for _, tabName in ipairs(S.tabOrder) do
-            local tab = S.tabs[tabName]
-            if tab then
-                tab.button.Visible = true
-                for _, subName in ipairs(tab.subOrder) do
-                    tab.subs[subName].button.Visible = true
-                end
-            end
-        end
-        return
-    end
-
-    local tabHit, subHit = {}, {}
-    local firstTab, firstSub
-
-    for _, c in ipairs(searchCards) do
-        local titleHit = string.find(c.title, q, 1, true) ~= nil
-        local any = titleHit
-        for _, r in ipairs(c.rows) do
-            local hit = titleHit or (string.find(r.text, q, 1, true) ~= nil)
-            r.row.Visible = hit
-            if hit then any = true end
-        end
-        c.card.Visible = any
-        if any then
-            tabHit[c.tab] = true
-            subHit[c.tab .. "\0" .. c.sub] = true
-            if not firstTab then firstTab, firstSub = c.tab, c.sub end
-        end
-    end
-
-    for _, tabName in ipairs(S.tabOrder) do
-        local tab = S.tabs[tabName]
-        if tab then
-            tab.button.Visible = tabHit[tabName] and true or false
-            for _, subName in ipairs(tab.subOrder) do
-                tab.subs[subName].button.Visible =
-                    subHit[tabName .. "\0" .. subName] and true or false
-            end
-        end
-    end
-
-    if not firstTab then return end
-
-    -- stay where you are while the page you are on still has matches
-    if not tabHit[S.activeTab] then
-        selectTab(firstTab)
-        selectSub(firstTab, firstSub)
-        return
-    end
-
-    local tab = S.tabs[S.activeTab]
-    if tab and not subHit[S.activeTab .. "\0" .. tostring(tab.activeSub)] then
-        for _, subName in ipairs(tab.subOrder) do
-            if subHit[S.activeTab .. "\0" .. subName] then
-                selectSub(S.activeTab, subName)
-                break
-            end
-        end
-    end
-end
 
 
 ----------------------------------------------------------------------
@@ -6768,14 +6611,13 @@ local function run(profile)
         selectTab(S.tabOrder[1])
     end
 
-    -- the menu is finished, so the rows can be indexed for the search box
-    buildSearchIndex()
-    S.ui.search:GetPropertyChangedSignal("Text"):Connect(function()
-        applySearch(S.ui.search.Text)
-    end)
+    S.ui.topTitle.Text = profile.name or "Unknown game"
+    S.ui.topSub.Text = string.format("%s profile  ·  %d features  ·  place %s",
+        tostring(profile.kind or "generic"),
+        #packList,
+        tostring(game.PlaceId))
 
     S.ui.gear.MouseButton1Click:Connect(function()
-        S.ui.search.Text = ""
         selectTab("CONFIG")
     end)
     S.ui.gear.MouseEnter:Connect(function()
