@@ -541,6 +541,8 @@ local function baseConfig()
         aeroLead         = 0,
         aeroPing         = true,
         aeroAnnounce     = true,
+
+        gamePick         = "Keep detected",
         shotAuto        = true,
         shotSlots       = {},
         timingLead      = 20,
@@ -1602,7 +1604,7 @@ local function buildGui(gameLabel)
     local gearBtn = Instance.new("TextButton")
     gearBtn.Name = "Gear"
     gearBtn.AnchorPoint = Vector2.new(1, 0)
-    gearBtn.Position = UDim2.new(1, -24, 0, 18)
+    gearBtn.Position = UDim2.new(1, -62, 0, 18)
     gearBtn.Size = UDim2.new(0, 34, 0, 34)
     gearBtn.BackgroundColor3 = THEME.panel
     gearBtn.BackgroundTransparency = 1
@@ -1628,6 +1630,182 @@ local function buildGui(gameLabel)
     for _, d in ipairs(gearBtn:GetDescendants()) do
         if d:IsA("GuiObject") then d.ZIndex = 3 end
     end
+
+    -- Close. Hides the window; INSERT brings it back. It does not unload,
+    -- because a button that kills ESP mid-game one pixel from the gear is
+    -- a worse accident than one that hides a panel.
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Name = "Close"
+    closeBtn.AnchorPoint = Vector2.new(1, 0)
+    closeBtn.Position = UDim2.new(1, -20, 0, 18)
+    closeBtn.Size = UDim2.new(0, 34, 0, 34)
+    closeBtn.BackgroundColor3 = THEME.panel
+    closeBtn.BackgroundTransparency = 1
+    closeBtn.BorderSizePixel = 0
+    closeBtn.AutoButtonColor = false
+    closeBtn.Text = ""
+    closeBtn.ZIndex = 3
+    closeBtn.Parent = topBar
+    corner(closeBtn, 9)
+
+    local closeBars = {}
+    for i = 1, 2 do
+        local bar = Instance.new("Frame")
+        bar.AnchorPoint = Vector2.new(0.5, 0.5)
+        bar.Position = UDim2.new(0.5, 0, 0.5, 0)
+        bar.Size = UDim2.new(0, 13, 0, 1.6)
+        bar.Rotation = (i == 1) and 45 or -45
+        bar.BackgroundColor3 = THEME.dim
+        bar.BorderSizePixel = 0
+        bar.ZIndex = 4
+        bar.Parent = closeBtn
+        closeBars[i] = bar
+    end
+
+    closeBtn.MouseEnter:Connect(function()
+        TweenService:Create(closeBtn, TweenInfo.new(0.12),
+            { BackgroundTransparency = 0.25, BackgroundColor3 = THEME.bad }):Play()
+        for _, bar in ipairs(closeBars) do
+            TweenService:Create(bar, TweenInfo.new(0.12),
+                { BackgroundColor3 = THEME.text }):Play()
+        end
+    end)
+
+    closeBtn.MouseLeave:Connect(function()
+        TweenService:Create(closeBtn, TweenInfo.new(0.12),
+            { BackgroundTransparency = 1, BackgroundColor3 = THEME.panel }):Play()
+        for _, bar in ipairs(closeBars) do
+            TweenService:Create(bar, TweenInfo.new(0.12),
+                { BackgroundColor3 = THEME.dim }):Play()
+        end
+    end)
+
+    ------------------------------------------------------------------
+    -- reopen badge
+    --
+    -- What the window leaves behind when it closes: the mark, a live
+    -- dot, and a click to bring the menu back. It parents to the
+    -- ScreenGui rather than the window, so hiding the window cannot
+    -- hide it, and it drags on its own.
+    ------------------------------------------------------------------
+
+    local reopen = Instance.new("TextButton")
+    reopen.Name = "Reopen"
+    reopen.Size = UDim2.new(0, 48, 0, 48)
+    reopen.Position = UDim2.new(0, 40, 0, 40)
+    reopen.BackgroundColor3 = THEME.panel
+    reopen.BorderSizePixel = 0
+    reopen.AutoButtonColor = false
+    reopen.Text = ""
+    reopen.Visible = false
+    reopen.ZIndex = 40
+    reopen.Parent = gui
+    corner(reopen, 15)
+
+    local reopenStroke = stroke(reopen, THEME.blue2, 1.5, 0.25)
+
+    local reopenGlow = Instance.new("UIStroke")
+    reopenGlow.Thickness = 4
+    reopenGlow.Transparency = 0.84
+    reopenGlow.Color = THEME.cyan
+    reopenGlow.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    reopenGlow.Parent = reopen
+
+    local reopenGrad = Instance.new("UIGradient")
+    reopenGrad.Color = ColorSequence.new(THEME.deep, THEME.bg)
+    reopenGrad.Rotation = 120
+    reopenGrad.Parent = reopen
+
+    local reopenHolder = Instance.new("Frame")
+    reopenHolder.Size = UDim2.new(0, 30, 0, 30)
+    reopenHolder.Position = UDim2.new(0.5, -15, 0.5, -15)
+    reopenHolder.BackgroundTransparency = 1
+    reopenHolder.ClipsDescendants = true
+    reopenHolder.ZIndex = 41
+    reopenHolder.Parent = reopen
+    corner(reopenHolder, 9)
+
+    if mark then
+        local rimg = Instance.new("ImageLabel")
+        rimg.Size = UDim2.new(1, 0, 1, 0)
+        rimg.BackgroundTransparency = 1
+        rimg.Image = mark
+        rimg.ScaleType = Enum.ScaleType.Crop
+        rimg.ZIndex = 42
+        rimg.Parent = reopenHolder
+    else
+        local rd = Instance.new("Frame")
+        rd.Size = UDim2.new(0, 15, 0, 15)
+        rd.Position = UDim2.new(0.5, -7, 0.5, -7)
+        rd.BackgroundColor3 = THEME.blue
+        rd.BorderSizePixel = 0
+        rd.Rotation = 45
+        rd.ZIndex = 42
+        rd.Parent = reopenHolder
+        corner(rd, 3)
+    end
+
+    local reopenDot = Instance.new("Frame")
+    reopenDot.AnchorPoint = Vector2.new(1, 0)
+    reopenDot.Position = UDim2.new(1, -4, 0, 4)
+    reopenDot.Size = UDim2.new(0, 7, 0, 7)
+    reopenDot.BackgroundColor3 = THEME.good
+    reopenDot.BorderSizePixel = 0
+    reopenDot.ZIndex = 43
+    reopenDot.Parent = reopen
+    corner(reopenDot, 4)
+
+    reopen.MouseEnter:Connect(function()
+        TweenService:Create(reopen, TweenInfo.new(0.12),
+            { Size = UDim2.new(0, 54, 0, 54) }):Play()
+        TweenService:Create(reopenGlow, TweenInfo.new(0.12),
+            { Transparency = 0.6 }):Play()
+    end)
+
+    reopen.MouseLeave:Connect(function()
+        TweenService:Create(reopen, TweenInfo.new(0.12),
+            { Size = UDim2.new(0, 48, 0, 48) }):Play()
+        TweenService:Create(reopenGlow, TweenInfo.new(0.12),
+            { Transparency = 0.84 }):Play()
+    end)
+
+    -- Its own drag, with a threshold: a click that never moved is a
+    -- click, so parking the badge somewhere does not reopen the menu.
+    -- The "Moved" attribute carries the verdict instead of an upvalue,
+    -- because the click itself is handled in run(), where setMenuOpen is
+    -- in scope. An attribute is order-independent; two handlers racing
+    -- on the same signal would not be.
+    local badgeDrag, badgeStart, badgeOrigin = false, nil, nil
+    reopen:SetAttribute("Moved", false)
+
+    reopen.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            badgeDrag = true
+            reopen:SetAttribute("Moved", false)
+            badgeStart, badgeOrigin = input.Position, reopen.Position
+        end
+    end)
+
+    bindSignal(UserInputService.InputChanged, function(input)
+        if not badgeDrag then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement
+        and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local delta = input.Position - badgeStart
+        if math.abs(delta.X) > 4 or math.abs(delta.Y) > 4 then
+            reopen:SetAttribute("Moved", true)
+        end
+        reopen.Position = UDim2.new(
+            badgeOrigin.X.Scale, badgeOrigin.X.Offset + delta.X,
+            badgeOrigin.Y.Scale, badgeOrigin.Y.Offset + delta.Y)
+    end)
+
+    bindSignal(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            badgeDrag = false
+        end
+    end)
 
     local subBarHost = Instance.new("Frame")
     subBarHost.Name = "SubBarHost"
@@ -1717,7 +1895,8 @@ local function buildGui(gameLabel)
         main = main, navHost = navHost, pageHost = pageHost,
         subBarHost = subBarHost, overlay = overlay,
         status = statusText, watermark = watermark,
-        topTitle = topTitle, topSub = topSub, gear = gearBtn,
+        topTitle = topTitle, topSub = topSub,
+        gear = gearBtn, close = closeBtn, reopen = reopen,
         profileName = profileName, profileKind = profileKind,
         timingBar = timingBar, timingFill = timingFill,
         timingWindow = timingWindow, timingMarker = timingMarker,
@@ -1728,6 +1907,18 @@ end
 local function setMenuOpen(open)
     S.menuOpen = open
     if S.ui.main then S.ui.main.Visible = open end
+
+    -- The badge takes the window's place, literally: it parks at the
+    -- corner the window was sitting at, so it appears where you were
+    -- already looking instead of back at a fixed spot.
+    if S.ui.reopen then
+        if not open and S.ui.main then
+            local p = S.ui.main.Position
+            S.ui.reopen.Position =
+                UDim2.new(p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset)
+        end
+        S.ui.reopen.Visible = not open
+    end
 end
 
 ----------------------------------------------------------------------
@@ -6054,6 +6245,63 @@ function Tabs.buildConfigTab()
     addButton(p, "LOAD CONFIG", function() Cfgio.loadConfig(false) end)
     addNote(p, "Each game keeps its own file, so a profile you tune here never overwrites another.")
 
+    ------------------------------------------------------------------
+    -- game override
+    --
+    -- Detection reads a name, and failing that scores the world. Both
+    -- can land wrong. This is the manual answer, and it outranks every
+    -- guess: the choice is written against this universe id and used
+    -- straight away on the next run.
+    ------------------------------------------------------------------
+
+    local gm = addSection(cols[1], "Game", "FIND")
+
+    R.cfgMatched = addReadout(gm, "Matched by")
+    R.cfgGenre = addReadout(gm, "World scan")
+
+    local gameNames = { "Keep detected" }
+    for _, prof in ipairs(S.profiles or {}) do
+        table.insert(gameNames, prof.name)
+    end
+    addDropdown(gm, "Force game", "gamePick", gameNames)
+
+    addButton(gm, "BIND AND RELOAD NOTE", function()
+        local cfg = CFG()
+        local pick = tostring(cfg.gamePick or "")
+
+        if pick == "" or pick == "Keep detected" then
+            if type(S.clearGame) == "function" and S.clearGame() then
+                notify("Binding cleared. Run the script again to redetect.",
+                    "good", 8)
+            else
+                notify("Nothing bound for this universe.", "warn", 5)
+            end
+            return
+        end
+
+        local slug
+        for _, prof in ipairs(S.profiles or {}) do
+            if prof.name == pick then slug = prof.slug break end
+        end
+
+        if not slug then
+            notify("No profile named " .. pick .. ".", "bad", 6)
+            return
+        end
+
+        if type(S.bindGame) == "function" and S.bindGame(slug) then
+            notify(pick .. " bound to this universe. Run the script again "
+                .. "to load it.", "good", 10)
+        else
+            notify("Could not write the binding — this executor has no "
+                .. "writefile.", "bad", 8)
+        end
+    end)
+
+    addNote(gm, "Picking a game writes the choice and takes effect on the "
+        .. "next run, because the tab set and defaults are decided at load. "
+        .. "Keep detected clears it again.")
+
     local d = addSection(cols[2], "Diagnostics")
     addButton(d, "DUMP DIAGNOSTICS", function()
         local cfg = CFG()
@@ -6305,6 +6553,13 @@ local function updateReadouts()
     setReadout("cfgGame", S.profile.name)
     setReadout("cfgPlace", tostring(game.PlaceId))
     setReadout("cfgFile", Cfgio.configPath())
+    setReadout("cfgMatched", tostring(S.matchedBy or "unknown"),
+        (S.matchedBy == "genre") and THEME.warn or THEME.good)
+    local gs = S.genreScore
+    setReadout("cfgGenre", gs
+        and string.format("basketball %d  ·  shooter %d",
+            gs.basketball or 0, gs.shooter or 0)
+        or "not run")
 
     if S.ui.status then
         local bits = {}
@@ -6619,6 +6874,23 @@ local function run(profile)
 
     S.ui.gear.MouseButton1Click:Connect(function()
         selectTab("CONFIG")
+    end)
+
+    -- Wired here rather than in buildGui: setMenuOpen is declared below
+    -- that function and is not in its scope.
+    S.ui.close.MouseButton1Click:Connect(function()
+        setMenuOpen(false)
+        notify("Closed. Click the badge or press "
+            .. Bind.bindingLabel(cfg.menuKey) .. ".", "warn", 4)
+    end)
+
+    S.ui.reopen.MouseButton1Click:Connect(function()
+        -- a drag that parked the badge is not a click
+        if S.ui.reopen:GetAttribute("Moved") then
+            S.ui.reopen:SetAttribute("Moved", false)
+            return
+        end
+        setMenuOpen(true)
     end)
     S.ui.gear.MouseEnter:Connect(function()
         TweenService:Create(S.ui.gear, TweenInfo.new(0.12), { BackgroundTransparency = 0.3 }):Play()
@@ -7370,7 +7642,148 @@ function Detect.resolveProfile()
         if profile then return profile, how, candidate.source, candidate.name end
     end
 
+    -- No name matched. Read the world instead of giving up: a basketball
+    -- game and a shooter leave different words all over their instances.
+    local genre, evidence, score = Detect.genre()
+    Detect.lastEvidence = evidence
+    Detect.lastScore = score
+    if genre then
+        return Detect.generic(genre, shown), "genre", "world scan", shown
+    end
+
     return nil, "none", "none", shown
+end
+
+----------------------------------------------------------------------
+-- genre fallback
+--
+-- When no registry name matches, the world itself is still readable.
+-- These are not offsets and nothing here is a claim about a build: it
+-- is a keyword count over instance names that exist in the running
+-- place, scored live, every time. A word scores once no matter how
+-- many instances carry it, so one spammy folder cannot decide a game.
+--
+-- A genre hit picks which tabs get built and which defaults start on.
+-- It fills no address. Everything build-specific is still UNSET and
+-- still comes from the FIND tab.
+----------------------------------------------------------------------
+
+Detect.GENRE_WORDS = {
+    basketball = {
+        strong = { "basketball", "backboard", "freethrow", "jumpshot",
+                   "shotclock", "threepoint", "slamdunk" },
+        weak   = { "hoop", "rim", "dunk", "court", "dribble", "layup",
+                   "crossover", "rebound", "assist", "quarter", "netball" },
+    },
+    shooter = {
+        strong = { "crosshair", "hitmarker", "killfeed", "magazine",
+                   "ammocount", "muzzleflash", "bullethole" },
+        weak   = { "gun", "rifle", "pistol", "ammo", "reload", "weapon",
+                   "bullet", "scope", "sniper", "shotgun", "recoil",
+                   "silencer", "grenade", "headshot", "loadout" },
+    },
+}
+
+-- Caps are deliberate: a big place can hold a quarter of a million
+-- instances and a full walk would stall the load.
+Detect.GENRE_CAPS = { workspace = 7000, storage = 4000, small = 600 }
+
+function Detect.scoreGenre()
+    local score = { basketball = 0, shooter = 0 }
+    local hits = { basketball = {}, shooter = {} }
+    local counted = {}
+
+    local function band(genre, words, weight, key)
+        for _, word in ipairs(words) do
+            local tag = genre .. ":" .. word
+            if not counted[tag] and string.find(key, word, 1, true) then
+                counted[tag] = true
+                score[genre] = score[genre] + weight
+                table.insert(hits[genre], word)
+            end
+        end
+    end
+
+    local function consider(text)
+        if type(text) ~= "string" or text == "" then return end
+        local key = string.lower(text)
+        for genre, bands in pairs(Detect.GENRE_WORDS) do
+            band(genre, bands.strong, 3, key)
+            band(genre, bands.weak, 1, key)
+        end
+    end
+
+    local function sweep(root, cap)
+        if not root then return end
+        local n = 0
+        pcall(function()
+            for _, d in ipairs(root:GetDescendants()) do
+                n = n + 1
+                if n > cap then break end
+                consider(d.Name)
+            end
+        end)
+    end
+
+    for _, candidate in ipairs(Detect.nameCandidates()) do
+        consider(candidate.name)
+    end
+
+    sweep(Workspace, Detect.GENRE_CAPS.workspace)
+    sweep(ReplicatedStorage, Detect.GENRE_CAPS.storage)
+
+    pcall(function()
+        sweep(LocalPlayer:FindFirstChildOfClass("Backpack"), Detect.GENRE_CAPS.small)
+        sweep(game:GetService("StarterPack"), Detect.GENRE_CAPS.small)
+        sweep(PlayerGui, Detect.GENRE_CAPS.storage)
+    end)
+
+    return score, hits
+end
+
+-- Needs a real total and a clear lead, or it reports nothing. A hoop in
+-- a lobby of a shooter should not rename the game.
+Detect.GENRE_FLOOR = 4
+
+function Detect.genre()
+    local score, hits = Detect.scoreGenre()
+
+    local function wins(a, b)
+        return score[a] >= Detect.GENRE_FLOOR and score[a] >= score[b] * 2
+    end
+
+    if wins("basketball", "shooter") then
+        return "basketball", hits.basketball, score
+    end
+    if wins("shooter", "basketball") then
+        return "shooter", hits.shooter, score
+    end
+    return nil, {}, score
+end
+
+-- The generic profiles are the same builders the registry uses, so an
+-- auto-detected game gets the identical tab set and defaults a named
+-- one would. Only the label and the slug differ.
+function Detect.generic(genre, detectedName)
+    local shown = (type(detectedName) == "string" and detectedName ~= "")
+        and detectedName or "Unknown game"
+
+    local profile
+    if genre == "basketball" then
+        profile = basketball(shown, "generic_basketball")
+    else
+        profile = shooter(shown, "generic_shooter")
+    end
+
+    profile.auto = true
+    return profile
+end
+
+function Detect.evidenceText(words, score)
+    local shortList = {}
+    for i = 1, math.min(#words, 6) do shortList[i] = words[i] end
+    return string.format("%s  (basketball %d, shooter %d)",
+        table.concat(shortList, ", "), score.basketball, score.shooter)
 end
 
 function Detect.supportedList()
@@ -7392,6 +7805,26 @@ end
 ----------------------------------------------------------------------
 
 local function start(profile, detected, matchedBy, source)
+    -- Handed over before run(), because the CONFIG tab is built inside
+    -- run() and Detect is declared below it — out of its scope.
+    S.profiles = Detect.sortedProfiles()
+    S.matchedBy = matchedBy
+    S.genreScore = Detect.lastScore
+    S.bindGame = function(slug)
+        return Detect.saveBinding(game.GameId, slug)
+    end
+    S.clearGame = function()
+        if type(writefile) ~= "function" then return false end
+        local map = Detect.loadBindings()
+        if map[tostring(game.GameId)] == nil then return false end
+        map[tostring(game.GameId)] = nil
+        local encoded
+        if not pcall(function() encoded = HttpService:JSONEncode(map) end) then
+            return false
+        end
+        return (pcall(writefile, BINDINGS_FILE, encoded))
+    end
+
     local instance = run(profile)
 
     ENV.Noctra = ENV.Noctra or {}
@@ -7401,6 +7834,20 @@ local function start(profile, detected, matchedBy, source)
     ENV.Noctra.universeId = game.GameId
     ENV.Noctra.registry = REGISTRY
     ENV.Noctra.supported = Detect.supportedList
+    ENV.Noctra.genreScore = Detect.lastScore
+    ENV.Noctra.genreEvidence = Detect.lastEvidence
+
+    -- Say out loud that this was a guess from the world and not a named
+    -- profile, and say what decided it. A silent fallback is how you end
+    -- up tuning a game the script never actually recognised.
+    if matchedBy == "genre" then
+        notify("No name matched. Loaded the generic "
+            .. tostring(profile.kind) .. " profile from a world scan: "
+            .. Detect.evidenceText(Detect.lastEvidence or {},
+                Detect.lastScore or { basketball = 0, shooter = 0 })
+            .. ". Every offset is still UNSET — use FIND, or pick the real "
+            .. "game from CONFIG if it is in the list.", "warn", 16)
+    end
 
     -- picked the wrong one? clear it and run the script again
     ENV.Noctra.clearBinding = function()
